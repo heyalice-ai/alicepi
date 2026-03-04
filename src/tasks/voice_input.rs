@@ -17,6 +17,7 @@ struct VoiceInputConfig {
     stream_channels: usize,
     chunk_size: usize,
     capture_device: Option<String>,
+    capture_channel: Option<usize>,
     mock_file: Option<String>,
 }
 
@@ -28,6 +29,9 @@ impl VoiceInputConfig {
         let capture_device = env::var("CAPTURE_DEVICE")
             .ok()
             .or_else(|| env::var("AUDIO_CARD").ok());
+        let capture_channel = env::var("CAPTURE_CHANNEL")
+            .ok()
+            .and_then(|v| v.parse().ok());
         let mock_file = env::var("MOCK_AUDIO_FILE").ok();
 
         Self {
@@ -35,6 +39,7 @@ impl VoiceInputConfig {
             stream_channels,
             chunk_size,
             capture_device,
+            capture_channel,
             mock_file,
         }
     }
@@ -63,12 +68,20 @@ impl Drop for CaptureStream {
 struct AudioPipeline {
     target_channels: usize,
     chunk_size: usize,
+    capture_channel: Option<usize>,
     pending: Vec<f32>,
     resampler: Option<LinearResampler>,
 }
 
 impl AudioPipeline {
-    fn new(input_rate: u32, _input_channels: usize, target_rate: u32, target_channels: usize, chunk_size: usize) -> Self {
+    fn new(
+        input_rate: u32,
+        _input_channels: usize,
+        target_rate: u32,
+        target_channels: usize,
+        chunk_size: usize,
+        capture_channel: Option<usize>,
+    ) -> Self {
         let resampler = if input_rate != target_rate {
             Some(LinearResampler::new(input_rate, target_rate, target_channels))
         } else {
@@ -77,6 +90,7 @@ impl AudioPipeline {
         Self {
             target_channels,
             chunk_size,
+            capture_channel,
             pending: Vec::new(),
             resampler,
         }
@@ -87,7 +101,22 @@ impl AudioPipeline {
             return Vec::new();
         }
 
-        let mut output = convert_channels(input, input_channels, self.target_channels);
+        let input = if let Some(ch) = self.capture_channel {
+            if input_channels > 1 && ch < input_channels {
+                extract_channel(input, input_channels, ch)
+            } else {
+                input.to_vec()
+            }
+        } else {
+            input.to_vec()
+        };
+        let effective_channels = if self.capture_channel.is_some() && input_channels > 1 {
+            1
+        } else {
+            input_channels
+        };
+
+        let mut output = convert_channels(&input, effective_channels, self.target_channels);
         if let Some(resampler) = &mut self.resampler {
             output = resampler.process(&output);
         }
@@ -175,6 +204,13 @@ impl LinearResampler {
         self.pos = pos - keep_frame as f32;
         output
     }
+}
+
+fn extract_channel(input: &[f32], input_channels: usize, channel: usize) -> Vec<f32> {
+    let frames = input.len() / input_channels;
+    (0..frames)
+        .map(|f| input[f * input_channels + channel])
+        .collect()
 }
 
 fn convert_channels(input: &[f32], input_channels: usize, output_channels: usize) -> Vec<f32> {
@@ -317,6 +353,7 @@ fn start_capture(
             config.stream_sample_rate,
             config.stream_channels,
             config.chunk_size,
+            None,
         );
         Ok((
             CaptureStream {
@@ -372,6 +409,7 @@ fn start_live_capture(
         config.stream_sample_rate,
         config.stream_channels,
         config.chunk_size,
+        config.capture_channel,
     );
     if info.sample_rate != config.stream_sample_rate {
         tracing::warn!(
@@ -424,7 +462,12 @@ fn build_input_stream(
         .default_input_config()
         .map_err(|err| format!("failed to get default input config: {}", err))?;
 
-    let input_config = pick_input_config(&device, config.stream_sample_rate)
+    let min_channels = if config.capture_channel.is_some() {
+        2
+    } else {
+        1
+    };
+    let input_config = pick_input_config(&device, config.stream_sample_rate, min_channels)
         .unwrap_or_else(|| default_config.clone());
     let sample_format = input_config.sample_format();
     let stream_config: cpal::StreamConfig = input_config.into();
@@ -503,17 +546,27 @@ fn build_input_stream(
     ))
 }
 
-fn pick_input_config(device: &cpal::Device, target_rate: u32) -> Option<cpal::SupportedStreamConfig> {
+fn pick_input_config(
+    device: &cpal::Device,
+    target_rate: u32,
+    min_channels: u16,
+) -> Option<cpal::SupportedStreamConfig> {
     let mut configs = device.supported_input_configs().ok()?;
     configs.find_map(|config| {
+        let channels = config.channels();
         let min = config.min_sample_rate().0;
         let max = config.max_sample_rate().0;
-        if min <= target_rate && target_rate <= max && [
-            cpal::SampleFormat::F32,
-            cpal::SampleFormat::I16,
-            cpal::SampleFormat::U16,
-            cpal::SampleFormat::I32
-        ].contains(&config.sample_format()) {
+        if channels >= min_channels
+            && min <= target_rate
+            && target_rate <= max
+            && [
+                cpal::SampleFormat::F32,
+                cpal::SampleFormat::I16,
+                cpal::SampleFormat::U16,
+                cpal::SampleFormat::I32,
+            ]
+            .contains(&config.sample_format())
+        {
             Some(config.with_sample_rate(cpal::SampleRate(target_rate)))
         } else {
             None
@@ -539,6 +592,7 @@ async fn inject_audio_file(
         config.stream_sample_rate,
         config.stream_channels,
         config.chunk_size,
+        None,
     );
     let mut scratch = Vec::new();
     let sleep_ms = ((config.chunk_size as f32 / spec.sample_rate as f32) * 1000.0).max(1.0);
